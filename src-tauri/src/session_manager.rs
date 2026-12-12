@@ -5427,6 +5427,15 @@ fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
   }
 }
 
+/// 直聊会话运行态：锁定两名参与者。会话存在期间参与者豁免同代理
+/// evict/reclaim（见 is_direct_chat_protected），结束即释放；
+/// 协议/轻量成员不占 webview 名额，天然不受保活设置影响。
+#[derive(Clone)]
+struct DirectChatSession {
+  members: Vec<AccountKey>,
+  stop_requested: bool,
+}
+
 struct InnerState {
   store_path: PathBuf,
   app_data_dir: PathBuf,
@@ -5447,6 +5456,7 @@ struct InnerState {
   recent_muse_activity_ms: HashMap<AccountKey, u64>,
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   group_member_last_seen_msg: HashMap<(String, AccountKey), String>,
+  direct_chat_sessions: HashMap<String, DirectChatSession>,
   #[cfg(desktop)]
   group_member_locks: HashMap<AccountKey, Arc<tokio::sync::Mutex<()>>>,
   #[cfg_attr(not(desktop), allow(dead_code))]
@@ -6109,6 +6119,7 @@ impl SessionManager {
         recent_muse_activity_ms: HashMap::new(),
         group_context_synced: HashMap::new(),
         group_member_last_seen_msg: HashMap::new(),
+        direct_chat_sessions: HashMap::new(),
         #[cfg(desktop)]
         group_member_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
@@ -7621,6 +7632,14 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn is_direct_chat_protected(locked: &InnerState, key: &AccountKey) -> bool {
+    locked
+      .direct_chat_sessions
+      .values()
+      .any(|sess| sess.members.iter().any(|m| m == key))
+  }
+
+  #[cfg(desktop)]
   fn evict_same_proxy_group_warm_entries(
     app: &AppHandle,
     locked: &mut InnerState,
@@ -7636,6 +7655,7 @@ impl SessionManager {
           && Self::proxy_group_for_key(locked, k) == target_group
           && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
           && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+          && !Self::is_direct_chat_protected(&locked, k)
           && !needs_auth_members.contains(*k)
       })
       .cloned()
@@ -7664,6 +7684,7 @@ impl SessionManager {
           Some(*k) != protect
             && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
             && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+            && !Self::is_direct_chat_protected(&locked, k)
             && !needs_auth_members.contains(*k)
         })
         .min_by_key(|(_, entry)| (entry.last_used_ms, entry.view_instance_id))
@@ -7701,6 +7722,7 @@ impl SessionManager {
             entry.paint_ready
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+            && !Self::is_direct_chat_protected(&locked, k)
               && !needs_auth_members.contains(*k)
           })
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
@@ -7748,6 +7770,7 @@ impl SessionManager {
               && now.saturating_sub(entry.last_used_ms) >= idle_ms
               && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
               && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
+            && !Self::is_direct_chat_protected(&locked, k)
               && !needs_auth_members.contains(*k)
           })
           .map(|(k, entry)| (k.clone(), entry.last_used_ms))
@@ -18545,6 +18568,7 @@ impl SessionManager {
             let group = Self::proxy_group_for_key(&locked, &k);
             if !seen_groups.insert(group)
               && locked.in_flight_group_members.get(&k).copied().unwrap_or(0) == 0
+              && !Self::is_direct_chat_protected(&locked, &k)
               && !needs_auth_members.contains(&k)
             {
               if let Some(entry) = locked.warm_pool.remove(&k) {
@@ -19534,6 +19558,9 @@ impl SessionManager {
             existing.max_relay_hops = grp.max_relay_hops;
           }
           existing.cross_member_context = grp.cross_member_context;
+          if existing.direct_preset.is_none() {
+            existing.direct_preset = grp.direct_preset.clone();
+          }
           if existing.commander.is_none() && grp.commander.is_some() {
             existing.commander = grp.commander.filter(|c| existing.members.contains(c));
           }
@@ -21279,6 +21306,7 @@ impl SessionManager {
               existing.max_relay_hops = group.max_relay_hops;
               existing.commander = group.commander;
               existing.cross_member_context = group.cross_member_context;
+              existing.direct_preset = group.direct_preset;
               existing.shared_context = group.shared_context;
               existing.shared_skills = group.shared_skills;
               for msg in group.messages {
@@ -27184,6 +27212,7 @@ impl SessionManager {
         commander: None,
         thread_bindings: Vec::new(),
         cross_member_context: true,
+        direct_preset: None,
       };
       let new_id = record.id.clone();
       let group_payload = Self::group_metadata_event_payload(&record);
@@ -27862,8 +27891,18 @@ impl SessionManager {
     max_relay_hops: u8,
     commander: Option<AccountKey>,
     cross_member_context: Option<bool>,
+    direct_preset: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
-    let clamped_hops = max_relay_hops.clamp(1, 3);
+    // 直聊复用 max_relay_hops 表示轮次：2/3/5 轮，0 = 持续到手动停止；
+    // 其它模式维持原有 1..=3 跳/轮 clamp。
+    let clamped_hops = if workflow_mode == GroupWorkflowMode::Direct {
+      match max_relay_hops {
+        0 | 2 | 3 | 5 => max_relay_hops,
+        _ => 3,
+      }
+    } else {
+      max_relay_hops.clamp(1, 3)
+    };
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -27875,6 +27914,7 @@ impl SessionManager {
     let prev_hops = locked.store.group_chats[idx].max_relay_hops;
     let prev_commander = locked.store.group_chats[idx].commander.clone();
     let prev_cross = locked.store.group_chats[idx].cross_member_context;
+    let prev_preset = locked.store.group_chats[idx].direct_preset.clone();
 
     let next_commander = if let Some(raw_cmd) = commander {
       Self::normalize_group_member_key(&raw_cmd)
@@ -27896,12 +27936,27 @@ impl SessionManager {
     if let Some(cross) = cross_member_context {
       locked.store.group_chats[idx].cross_member_context = cross;
     }
+    if let Some(preset) = direct_preset {
+      let preset = preset.trim().to_string();
+      locked.store.group_chats[idx].direct_preset = if preset == "debate" {
+        Some("debate".to_string())
+      } else {
+        None
+      };
+    }
+    // 切出直聊模式即请求停止正在进行的直聊会话（当前一轮说完后停）。
+    if workflow_mode != GroupWorkflowMode::Direct {
+      if let Some(sess) = locked.direct_chat_sessions.get_mut(&group_id) {
+        sess.stop_requested = true;
+      }
+    }
 
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].workflow_mode = prev_mode;
       locked.store.group_chats[idx].max_relay_hops = prev_hops;
       locked.store.group_chats[idx].commander = prev_commander;
       locked.store.group_chats[idx].cross_member_context = prev_cross;
+      locked.store.group_chats[idx].direct_preset = prev_preset;
       return Err(err);
     }
     self.mark_store_dirty();
@@ -28499,9 +28554,17 @@ impl SessionManager {
         let sync_user_msg = Self::sanitize_sync_message_for_event(&user_msg);
         locked.store.group_chats[g_idx].messages.push(user_msg);
 
+        // 直聊进行中用户再发消息 = 插话：只入记录，不另行派发，
+        // 由直聊流水线在下一轮带入，避免与自动来回并发冲突。
+        let direct_interjection = workflow_mode == GroupWorkflowMode::Direct
+          && locked.direct_chat_sessions.contains_key(&group_id);
         let total_targets = target_accounts.len();
         let mut jobs = Vec::with_capacity(total_targets);
-        for (offset, (member_key, alias, auto_ch)) in target_accounts.into_iter().enumerate() {
+        for (offset, (member_key, alias, auto_ch)) in target_accounts
+          .into_iter()
+          .enumerate()
+          .filter(|_| !direct_interjection)
+        {
           let stage_label = if workflow_mode == GroupWorkflowMode::Review && total_targets >= 2 {
             if offset == 0 {
               Some("方案初稿".to_string())
@@ -28512,6 +28575,8 @@ impl SessionManager {
             }
           } else if workflow_mode == GroupWorkflowMode::Commander && !has_explicit_targets {
             Some("指挥拆解".to_string())
+          } else if workflow_mode == GroupWorkflowMode::Direct && offset < 2 {
+            Some("直聊·第1轮".to_string())
           } else {
             None
           };
@@ -28602,6 +28667,26 @@ impl SessionManager {
               )
               .await;
           });
+        }
+        GroupWorkflowMode::Direct => {
+          if !dispatch_jobs.is_empty() {
+            let mgr = Arc::clone(self);
+            let app_handle = app.clone();
+            let gid = group_id.clone();
+            let uid = user_msg_id.clone();
+            let raw_content = effective_raw_content.clone();
+            tauri::async_runtime::spawn(async move {
+              mgr
+                .run_group_direct_chat_pipeline(
+                  app_handle,
+                  gid,
+                  uid,
+                  raw_content,
+                  dispatch_jobs,
+                )
+                .await;
+            });
+          }
         }
         GroupWorkflowMode::A2aRelay => {
           let initial_visited: Vec<AccountKey> =
@@ -34640,6 +34725,313 @@ impl SessionManager {
     }
   }
 
+  pub async fn stop_group_direct_chat(&self, group_id: String) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    if let Some(sess) = locked.direct_chat_sessions.get_mut(&group_id) {
+      sess.stop_requested = true;
+    }
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// 直聊流水线：锁定两名成员自动来回对话，全文转述对方上一条回复。
+  /// 轮次复用 max_relay_hops（2/3/5 轮，一轮 = 双方各说一次；
+  /// 0 = 持续到手动停止，安全上限 100 轮）。会话期间参与者登记在
+  /// direct_chat_sessions，豁免同代理 evict/reclaim（轮次间隙也不释放）；
+  /// 用户在会话期间发的消息只入群记录、不另行派发，由本流水线在下一轮
+  /// 作为「用户插话」带入。停止方式：stop_group_direct_chat 或切出直聊模式，
+  /// 均在当前一轮说完后生效。
+  async fn run_group_direct_chat_pipeline(
+    self: Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    user_msg_id: String,
+    raw_user_content: String,
+    jobs: Vec<(
+      usize,
+      AccountKey,
+      String,
+      Option<String>,
+      Option<ProviderId>,
+    )>,
+  ) {
+    if jobs.len() < 2 {
+      for (_, _, msg_id, _, _) in &jobs {
+        self
+          .update_group_message_state(
+            &app,
+            &group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some(
+              "直聊需要两位成员：请 @ 选两位成员后再发送".to_string(),
+            )),
+            true,
+          )
+          .await;
+      }
+      return;
+    }
+    // 只锁定前两位，其余候场消息明确报错，避免误以为会参与。
+    for (_, _, msg_id, _, _) in &jobs[2..] {
+      self
+        .update_group_message_state(
+          &app,
+          &group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some("直聊仅锁定前两位成员，本成员未参与".to_string())),
+          true,
+        )
+        .await;
+    }
+    let participants: Vec<(AccountKey, String, Option<ProviderId>)> = jobs[..2]
+      .iter()
+      .map(|(_, k, m, _, a)| (k.clone(), m.clone(), a.clone()))
+      .collect();
+
+    let (rounds, debate_preset, aliases, mut seen_user_ids) = {
+      let mut locked = self.inner.lock().await;
+      if locked.direct_chat_sessions.contains_key(&group_id) {
+        drop(locked);
+        for (_, msg_id, _) in &participants {
+          self
+            .update_group_message_state(
+              &app,
+              &group_id,
+              msg_id,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some("直聊会话正在进行中，请先停止再开启新会话".to_string())),
+              true,
+            )
+            .await;
+        }
+        return;
+      }
+      locked.direct_chat_sessions.insert(
+        group_id.clone(),
+        DirectChatSession {
+          members: participants.iter().map(|(k, _, _)| k.clone()).collect(),
+          stop_requested: false,
+        },
+      );
+      let grp = locked.store.group_chats.iter().find(|g| g.id == group_id);
+      let rounds = grp.map(|g| g.max_relay_hops).unwrap_or(3);
+      let debate = grp
+        .and_then(|g| g.direct_preset.as_deref())
+        .is_some_and(|p| p == "debate");
+      let aliases: Vec<String> = participants
+        .iter()
+        .map(|(k, _, _)| {
+          Self::resolve_member_alias_locked(&locked, k)
+            .unwrap_or_else(|| k.uuid.chars().take(6).collect())
+        })
+        .collect();
+      let seen: std::collections::HashSet<String> = grp
+        .map(|g| {
+          g.messages
+            .iter()
+            .filter(|m| m.role == "user")
+            .map(|m| m.id.clone())
+            .collect()
+        })
+        .unwrap_or_default();
+      (rounds, debate, aliases, seen)
+    };
+
+    let total_turns: usize = if rounds == 0 {
+      200 // 持续模式安全上限 100 轮，正常靠手动停止
+    } else {
+      (rounds as usize) * 2
+    };
+    let mut last_reply: Option<String> = None;
+    let mut current_user_msg_id = user_msg_id.clone();
+
+    for turn in 0..total_turns {
+      // 停止检查 + 收集用户插话
+      let interjections: Vec<String> = {
+        let locked = self.inner.lock().await;
+        let stop = locked
+          .direct_chat_sessions
+          .get(&group_id)
+          .map(|s| s.stop_requested)
+          .unwrap_or(true);
+        let mode_ok = locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .is_some_and(|g| g.workflow_mode == GroupWorkflowMode::Direct);
+        if stop || !mode_ok {
+          break;
+        }
+        let mut notes = Vec::new();
+        if let Some(grp) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
+          for m in &grp.messages {
+            if m.role == "user" && !seen_user_ids.contains(&m.id) {
+              seen_user_ids.insert(m.id.clone());
+              if !m.content.trim().is_empty() {
+                notes.push(m.content.trim().to_string());
+              }
+              current_user_msg_id = m.id.clone();
+            }
+          }
+        }
+        notes
+      };
+
+      let side = turn % 2;
+      let round_no = turn / 2 + 1;
+      let (member_key, first_msg_id, auto_ch) = &participants[side];
+      let other_alias = &aliases[1 - side];
+      let stage_label = if debate_preset {
+        format!(
+          "直聊辩论·第{round_no}轮·{}",
+          if side == 0 { "正方" } else { "反方" }
+        )
+      } else {
+        format!("直聊·第{round_no}轮")
+      };
+
+      // 前两轮复用发送时已建的候场消息，之后每轮新建一条。
+      let msg_id = if turn < 2 {
+        first_msg_id.clone()
+      } else {
+        let new_id = Uuid::new_v4().hyphenated().to_string();
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          let Some(g_idx) = locked
+            .store
+            .group_chats
+            .iter()
+            .position(|g| g.id == group_id)
+          else {
+            break;
+          };
+          locked.store.group_chats[g_idx]
+            .messages
+            .push(GroupChatMessage {
+              id: new_id.clone(),
+              role: "assistant".to_string(),
+              sender: Some(member_key.clone()),
+              sender_name: aliases[side].clone(),
+              content: String::new(),
+              created_at_ms: now_ms(),
+              status: GroupReplyStatus::Queued,
+              targets: Vec::new(),
+              error: None,
+              stage_label: Some(stage_label.clone()),
+              hop_depth: turn as u8,
+              auto_routed_channel: auto_ch.as_ref().map(|p| p.as_str().to_string()),
+              media: Vec::new(),
+              pending_approval: None,
+              remote_id: None,
+              note_actions: Vec::new(),
+              reply_to_id: None,
+            });
+          let msgs = &mut locked.store.group_chats[g_idx].messages;
+          if msgs.len() > 120 {
+            let excess = msgs.len() - 120;
+            msgs.drain(..excess);
+          }
+          let _ = save_store_atomic(&locked.store_path, &locked.store);
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(&app, &snap);
+        new_id
+      };
+
+      let interjection_block = if interjections.is_empty() {
+        String::new()
+      } else {
+        format!("\n\n\n{}", interjections.join("\n"))
+      };
+      let (raw_content, stage_inst) = if turn == 0 {
+        let inst = if debate_preset {
+          format!(
+  "你正在与「{other_alias}」进行正反辩论，你是正方（第{round_no}轮）。请针对用户议题立论，给出核心观点与依据；之后对方会反驳，你再逐轮回应。不要 @ 对方，不要替对方发言。"
+  )
+        } else {
+          format!(
+  "你正在与「{other_alias}」直接对话（第{round_no}轮）。请针对用户的话题先发言；之后对方会回应你，你们将自动来回沟通。不要 @ 对方，不要替对方发言。"
+  )
+        };
+        (format!("{raw_user_content}{interjection_block}"), inst)
+      } else {
+        let prev = last_reply.clone().unwrap_or_default();
+        let inst = if debate_preset {
+          format!(
+  "你正在与「{other_alias}」进行正反辩论，你是{}（第{round_no}轮）。请直接回应对方上一条发言：指出分歧、反驳或补充依据，推进讨论。不要 @ 对方，不要替对方发言。",
+  if side == 0 { "正方"} else { "反方"}
+  )
+        } else {
+          format!(
+  "你正在与「{other_alias}」直接对话（第{round_no}轮）。请直接回应对方上一条发言，推进沟通：可补充、质疑、给方案或确认共识。不要 @ 对方，不要替对方发言。"
+  )
+        };
+        (
+          format!("「{other_alias}」刚才说：\n{prev}{interjection_block}"),
+          inst,
+        )
+      };
+
+      // 全文转述：超长走附件通道（仿评审流水线），不截断对方发言。
+      let (raw_content, fallback_inst, attachment) =
+        if raw_content.chars().count() > REVIEW_INLINE_CHAR_LIMIT {
+          let filename = format!("direct-chat-turn-{turn}.md");
+          let note = format!(
+            "请完整阅读我附带的 `{filename}` 文档（内含对方上一条发言全文），然后按直聊要求回应。"
+          );
+          let truncated: String = raw_content
+            .chars()
+            .take(REVIEW_FALLBACK_CHAR_LIMIT)
+            .collect();
+          (
+            note,
+            Some(format!("{truncated}\n...(后续超长内容已略)")),
+            Some(GroupAttachment {
+              filename,
+              mime_type: "text/markdown".to_string(),
+              content: raw_content,
+            }),
+          )
+        } else {
+          (raw_content, None, None)
+        };
+
+      let reply_opt = self
+        .run_group_member_turn_with_failover(
+          &app,
+          &group_id,
+          member_key,
+          &msg_id,
+          &current_user_msg_id,
+          &raw_content,
+          Some(&stage_inst),
+          fallback_inst.as_deref(),
+          attachment.as_ref(),
+          turn.min(u8::MAX as usize) as u8,
+          auto_ch.as_ref(),
+        )
+        .await;
+      match reply_opt {
+        Some((_, reply_text)) if !reply_text.trim().is_empty() => {
+          last_reply = Some(reply_text);
+        }
+        _ => break,
+      }
+    }
+
+    // 会话结束：释放保活豁免，未用上的候场消息标记中止。
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.direct_chat_sessions.remove(&group_id);
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(&app, &snap);
+  }
   #[allow(clippy::too_many_arguments)]
   fn run_group_a2a_chain(
     self: Arc<Self>,
@@ -35509,6 +35901,7 @@ impl SessionManager {
           GroupWorkflowMode::Review => "协作评审",
           GroupWorkflowMode::A2aRelay => "AI互传接力",
           GroupWorkflowMode::Commander => "指挥官统筹",
+    GroupWorkflowMode::Direct => "直聊",
         };
         (g.id.clone(), g.name.clone(), mode)
       })
@@ -35736,7 +36129,7 @@ impl SessionManager {
       (grp.name.clone(), grp.max_relay_hops)
     };
     let snap = self
-      .update_group_workflow(group_id.to_string(), mode, hops, None, None)
+      .update_group_workflow(group_id.to_string(), mode, hops, None, None, None)
       .await?;
     self.emit_snapshot(app, &snap);
     let label = match mode {
@@ -35744,6 +36137,7 @@ impl SessionManager {
       GroupWorkflowMode::Review => "协作评审",
       GroupWorkflowMode::A2aRelay => "AI互传接力",
       GroupWorkflowMode::Commander => "指挥官统筹",
+    GroupWorkflowMode::Direct => "直聊",
     };
     Ok((gname, label))
   }
@@ -35802,6 +36196,7 @@ impl SessionManager {
         GroupWorkflowMode::Commander,
         hops,
         Some(picked.1),
+        None,
         None,
       )
       .await?;
@@ -36607,6 +37002,7 @@ mod tests {
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      direct_preset: None,
       messages: vec![
         GroupChatMessage {
           id: "msg-old-removed".to_string(),
@@ -36930,6 +37326,7 @@ mod tests {
           updated_at_ms: 1,
         }],
         cross_member_context: true,
+        direct_preset: None,
       });
     }
 
@@ -36942,7 +37339,7 @@ mod tests {
     assert!(full.contains("ClaudeCLI"));
 
     let wf_snap = mgr
-      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None)
+      .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None, None)
       .await
       .unwrap();
     assert_eq!(wf_snap.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
@@ -37088,6 +37485,7 @@ mod tests {
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      direct_preset: None,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -37215,6 +37613,7 @@ mod tests {
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      direct_preset: None,
     });
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
 
@@ -37344,6 +37743,7 @@ mod tests {
         commander: None,
         thread_bindings: vec![],
         cross_member_context: true,
+        direct_preset: None,
       }],
       external_agents: Vec::new(),
       cue_direct_chats: Vec::new(),
@@ -37820,6 +38220,7 @@ mod tests {
       commander: Some(k_arch.clone()),
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      direct_preset: None,
     });
 
     let eligible = SessionManager::collect_group_eligible_members_locked(&locked, 0);
@@ -37922,6 +38323,7 @@ mod tests {
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      direct_preset: None,
     });
 
     // 撤销 append 恢复原文
@@ -38220,6 +38622,7 @@ mod tests {
       commander: None,
       thread_bindings: Vec::new(),
       cross_member_context: true,
+      direct_preset: None,
       messages: vec![
         GroupChatMessage {
           id: "u1".to_string(),
@@ -38380,7 +38783,7 @@ mod tests {
     assert_eq!(p_seen, "继续");
 
     mgr
-      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(false))
+      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(false), None)
       .await
       .unwrap();
     {
@@ -38411,7 +38814,7 @@ mod tests {
     assert!(!p_quote.contains("alice"));
 
     mgr
-      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(true))
+      .update_group_workflow(group_id.clone(), GroupWorkflowMode::Parallel, 2, None, Some(true), None)
       .await
       .unwrap();
     {

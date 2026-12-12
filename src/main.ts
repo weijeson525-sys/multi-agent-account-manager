@@ -4040,7 +4040,9 @@ function renderDesktopDetailDrawer(
           ? t("串行交叉评审")
           : group.workflowMode === "a2a_relay"
             ? t("接力协同 (A2A)")
-            : t("并行广播");
+            : group.workflowMode === "direct"
+              ? t("直聊")
+              : t("并行广播");
     return `
       <aside class="wx-detail-drawer">
         ${closeHeader}
@@ -11178,7 +11180,11 @@ function formatComposerHintText(
         ? t(" · 评审流（初稿 → 评审 → 定稿）")
         : workflowMode === "a2a_relay"
           ? t(" · A2A接力（最多 {0} 跳）", maxRelayHops)
-          : "";
+          : workflowMode === "direct"
+            ? maxRelayHops === 0
+              ? t(" · 直聊（持续到手动停止）")
+              : t(" · 直聊（{0} 轮）", maxRelayHops)
+            : "";
   if (inline.hasMention) {
     if (inline.isAll) {
       return t("检测到 @全体成员：将按排队限流向全员转发{0}", modeSuffix);
@@ -11230,6 +11236,11 @@ function formatComposerHintText(
   }
   if (workflowMode === "a2a_relay") {
     return t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
+  }
+  if (workflowMode === "direct") {
+    return maxRelayHops === 0
+      ? t("直聊模式：@ 选两位成员发送话题，两人将自动来回对话直到你点停止；你中途发消息会作为插话带入下一轮")
+      : t("直聊模式：@ 选两位成员发送话题，两人将自动来回对话 {0} 轮；你中途发消息会作为插话带入下一轮", maxRelayHops);
   }
   return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
 }
@@ -11311,6 +11322,17 @@ function renderGroupMessagesHtml(
       )
     : activeGroup.messages;
 
+  // 直聊双栏：参与者取最近一条用户消息 @ 的前两位，否则群成员前两位。
+  const directParticipants: AccountKey[] =
+    activeGroup.workflowMode === "direct"
+      ? (() => {
+          for (let i = activeGroup.messages.length - 1; i >= 0; i -= 1) {
+            const m = activeGroup.messages[i];
+            if (m.role === "user" && m.targets.length >= 2) return m.targets.slice(0, 2);
+          }
+          return activeGroup.members.slice(0, 2);
+        })()
+      : [];
   let prevGroupMsgMs: number | null = null;
   return activeGroup.messages.length === 0
     ? `
@@ -11374,7 +11396,7 @@ function renderGroupMessagesHtml(
                 : "";
               return `
                 ${timeDividerHtml}
-                <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
+                <div class="group-msg user ${directParticipants.length === 2 ? "direct-full" : ""}" data-msg-id="${escapeHtml(msg.id)}">
                   <div class="group-msg-user-col">
                     <div class="group-bubble user">
                       ${targetSummary}
@@ -11531,7 +11553,7 @@ function renderGroupMessagesHtml(
 
             return `
               ${timeDividerHtml}
-              <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
+              <div class="group-msg assistant ${directParticipants.length === 2 && senderKey ? (sameAccountKey(senderKey, directParticipants[0]) ? "direct-col-left" : sameAccountKey(senderKey, directParticipants[1]) ? "direct-col-right" : "direct-full") : ""}" data-msg-id="${escapeHtml(msg.id)}">
                 <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
                   ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind)}
                 </button>
@@ -11896,7 +11918,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>`
           : ""
       }
-      <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
+      ${
+        workflowMode === "direct" && activeGroup.members.length >= 2
+          ? `<div class="direct-split-header"><span>${escapeHtml(resolveMemberMeta(state, activeGroup.members[0]).alias)}</span><span class="direct-split-vs">${tHtml(activeGroup.directPreset === "debate" ? "直聊辩论" : "直聊")}</span><span>${escapeHtml(resolveMemberMeta(state, activeGroup.members[1]).alias)}</span></div>`
+          : ""
+      }
+      <div class="group-messages ${workflowMode === "direct" ? "direct-split" : ""}" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
           !isMobile
@@ -11908,10 +11935,20 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
                 <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
                 <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "direct" ? "active" : ""}" data-workflow-mode="direct" type="button">${tHtml("直聊")}</button>
               </div>
               ${commanderSelectHtml}
               ${
-                workflowMode === "a2a_relay" || workflowMode === "commander"
+                workflowMode === "direct"
+                  ? `<div class="workflow-hops-group compact">
+                      <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2轮")}</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3轮")}</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${tHtml("5轮")}</button>
+                      <button class="workflow-hop-btn ${maxRelayHops === 0 ? "active" : ""}" data-relay-hops="0" type="button">${tHtml("持续")}</button>
+                      <button class="workflow-hop-btn ${activeGroup.directPreset === "debate" ? "active" : ""}" data-direct-preset="debate" type="button" title="${tHtml("正反辩论预设（默认中性直聊）")}">${tHtml("辩论")}</button>
+                      ${memberEntries.some((m) => m.isBusy) ? `<button id="group-direct-stop-btn" class="workflow-hop-btn direct-stop-btn" type="button">${tHtml("停止直聊")}</button>` : ""}
+                    </div>`
+                  : workflowMode === "a2a_relay" || workflowMode === "commander"
                   ? `<div class="workflow-hops-group compact">
                       <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${workflowMode === "commander" ? tHtml("1轮") : tHtml("1跳")}</button>
                       <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${workflowMode === "commander" ? tHtml("2轮") : tHtml("2跳")}</button>
@@ -11959,9 +11996,20 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审流")}</button>
             <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("A2A接力")}</button>
             <button class="workflow-mode-btn ${workflowMode === "commander" ? "active" : ""}" data-workflow-mode="commander" type="button">${tHtml("指挥官")}</button>
+            <button class="workflow-mode-btn ${workflowMode === "direct" ? "active" : ""}" data-workflow-mode="direct" type="button">${tHtml("直聊")}</button>
           </div>
           ${commanderSelectHtml}
-          ${workflowMode === "a2a_relay" || workflowMode === "commander" ? `
+          ${workflowMode === "direct" ? `
+            <div class="workflow-hops-group">
+              <span class="workflow-label">${tHtml("直聊轮次")}</span>
+              <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2轮")}</button>
+              <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3轮")}</button>
+              <button class="workflow-hop-btn ${maxRelayHops === 5 ? "active" : ""}" data-relay-hops="5" type="button">${tHtml("5轮")}</button>
+              <button class="workflow-hop-btn ${maxRelayHops === 0 ? "active" : ""}" data-relay-hops="0" type="button">${tHtml("持续")}</button>
+              <button class="workflow-hop-btn ${activeGroup.directPreset === "debate" ? "active" : ""}" data-direct-preset="debate" type="button">${tHtml("辩论")}</button>
+              ${memberEntries.some((m) => m.isBusy) ? `<button id="group-direct-stop-btn" class="workflow-hop-btn direct-stop-btn" type="button">${tHtml("停止直聊")}</button>` : ""}
+            </div>
+          ` : workflowMode === "a2a_relay" || workflowMode === "commander" ? `
             <div class="workflow-hops-group">
               <span class="workflow-label">${workflowMode === "commander" ? tHtml("轮次上限") : tHtml("接力上限")}</span>
               <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${workflowMode === "commander" ? tHtml("1轮") : tHtml("1跳")}</button>
@@ -13951,6 +13999,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         commander: activeGroup.commander ?? null,
       });
     });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-direct-preset]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      if (!activeGroup) return;
+      await callCommand("update_group_workflow", {
+        groupId: activeGroup.id,
+        workflowMode: activeGroup.workflowMode ?? "direct",
+        maxRelayHops: activeGroup.maxRelayHops ?? 3,
+        commander: activeGroup.commander ?? null,
+        directPreset: activeGroup.directPreset === "debate" ? "neutral" : "debate",
+      });
+    });
+  });
+
+  document.querySelector("#group-direct-stop-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "none" || !state.activeGroupId) return;
+    await callCommand("stop_group_direct_chat", { groupId: state.activeGroupId });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-toggle-cross-ctx]").forEach((btn) => {

@@ -415,7 +415,7 @@ export interface GroupMemberRole {
   cueAgentUid?: string | null;
 }
 
-export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay" | "commander";
+export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay" | "commander" | "direct";
 
 export interface GroupThreadBinding {
   member: AccountKey;
@@ -580,6 +580,7 @@ export interface GroupChatRecord {
   commander?: AccountKey | null;
   threadBindings?: GroupThreadBinding[];
   crossMemberContext?: boolean;
+  directPreset?: string | null;
 }
 
 export interface NoteRecord {

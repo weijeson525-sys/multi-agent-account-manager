@@ -12126,3 +12126,34 @@ body.wx-col-resizing * {
   color: var(--danger);
   word-break: break-word;
 }
+
+/* 直聊双栏：左/右按参与者分栏，用户消息与其它成员跨栏 */
+.direct-split-header {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 12px;
+  padding: 8px 20px 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+.direct-split-header span:last-child { text-align: right; }
+.direct-split-vs { font-weight: 400; opacity: 0.75; }
+.group-messages.direct-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-content: start;
+  column-gap: 18px;
+}
+.group-messages.direct-split .chat-time-divider,
+.group-messages.direct-split .group-msg.direct-full,
+.group-messages.direct-split .group-empty-chat {
+  grid-column: 1 / -1;
+}
+.group-messages.direct-split .group-msg.direct-col-left { grid-column: 1; }
+.group-messages.direct-split .group-msg.direct-col-right {
+  grid-column: 2;
+  border-left: 1px dashed var(--border-strong);
+  padding-left: 14px;
+}
+.workflow-hop-btn.direct-stop-btn { color: var(--danger, #c0392b); }

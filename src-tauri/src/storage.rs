@@ -820,6 +820,10 @@ pub enum GroupWorkflowMode {
   Review,
   A2aRelay,
   Commander,
+  /// 直聊：锁定两名成员自动来回对话（全文转述），轮次复用 max_relay_hops
+  /// （2/3/5 轮，0 = 持续到手动停止）。旧版本读到未知变体时
+  /// migrate_from_value 会回退为默认 Parallel，不丢消息。
+  Direct,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1083,6 +1087,9 @@ pub struct GroupChatRecord {
   pub thread_bindings: Vec<GroupThreadBinding>,
   #[serde(default = "default_true")]
   pub cross_member_context: bool,
+  /// 直聊预设：None/"neutral" = 中性直聊，"debate" = 正反辩论。
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub direct_preset: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2688,6 +2695,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         commander,
         thread_bindings,
         cross_member_context,
+        direct_preset: item_obj
+          .get("directPreset")
+          .and_then(|v| v.as_str())
+          .map(ToString::to_string),
       });
     }
   }

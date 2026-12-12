@@ -2673,13 +2673,33 @@ async fn update_group_workflow(
   max_relay_hops: u8,
   commander: Option<AccountKey>,
   cross_member_context: Option<bool>,
+  direct_preset: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以修改协作模式".to_string());
   }
   mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops, commander, cross_member_context)
+    .update_group_workflow(
+      group_id,
+      workflow_mode,
+      max_relay_hops,
+      commander,
+      cross_member_context,
+      direct_preset,
+    )
     .await
+}
+
+#[tauri::command]
+async fn stop_group_direct_chat(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以停止直聊".to_string());
+  }
+  mgr.stop_group_direct_chat(group_id).await
 }
 
 #[tauri::command]
@@ -3172,6 +3192,7 @@ pub fn run() {
       test_mcp_server,
       pick_local_attachment_files,
       update_group_workflow,
+      stop_group_direct_chat,
       reset_group_thread_binding,
       get_site_adapters,
       save_site_adapter_overrides,
