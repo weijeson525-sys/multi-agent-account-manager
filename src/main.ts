@@ -11182,7 +11182,7 @@ function formatComposerHintText(
           ? t(" · A2A接力（最多 {0} 跳）", maxRelayHops)
           : workflowMode === "direct"
             ? maxRelayHops === 0
-              ? t(" · 直聊（持续到手动停止）")
+              ? t(" · 直聊（持续到手动停止，最多100轮）")
               : t(" · 直聊（{0} 轮）", maxRelayHops)
             : "";
   if (inline.hasMention) {
@@ -11784,6 +11784,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     </div>
   `;
 
+  // 直聊双栏标题与消息分栏同源：最近一条用户消息 @ 的前两位，否则群成员前两位。
+  const directHeaderParticipants: AccountKey[] = (() => {
+    for (let i = activeGroup.messages.length - 1; i >= 0; i -= 1) {
+      const m = activeGroup.messages[i];
+      if (m.role === "user" && m.targets.length >= 2) return m.targets.slice(0, 2);
+    }
+    return activeGroup.members.slice(0, 2);
+  })();
   const commanderMember =
     (activeGroup.commander &&
       activeGroup.members.find((m) => sameAccountKey(m, activeGroup.commander!))) ??
@@ -11920,7 +11928,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       }
       ${
         workflowMode === "direct" && activeGroup.members.length >= 2
-          ? `<div class="direct-split-header"><span>${escapeHtml(resolveMemberMeta(state, activeGroup.members[0]).alias)}</span><span class="direct-split-vs">${tHtml(activeGroup.directPreset === "debate" ? "直聊辩论" : "直聊")}</span><span>${escapeHtml(resolveMemberMeta(state, activeGroup.members[1]).alias)}</span></div>`
+          ? `<div class="direct-split-header"><span>${escapeHtml(resolveMemberMeta(state, directHeaderParticipants[0]).alias)}</span><span class="direct-split-vs">${tHtml(activeGroup.directPreset === "debate" ? "直聊辩论" : "直聊")}</span><span>${escapeHtml(resolveMemberMeta(state, directHeaderParticipants[1]).alias)}</span></div>`
           : ""
       }
       <div class="group-messages ${workflowMode === "direct" ? "direct-split" : ""}" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${msgsHtml}</div>

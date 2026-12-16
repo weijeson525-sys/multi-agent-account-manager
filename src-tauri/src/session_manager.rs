@@ -5434,6 +5434,9 @@ fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
 struct DirectChatSession {
   members: Vec<AccountKey>,
   stop_requested: bool,
+  // 发起本会话的用户消息 id：发送路径同步预注册，流水线据此认领，
+  // 避免 spawn 后注册前的窗口里第二条消息/停止请求丢失。
+  owner_user_msg_id: String,
 }
 
 struct InnerState {
@@ -27945,6 +27948,10 @@ impl SessionManager {
       };
     }
     // 切出直聊模式即请求停止正在进行的直聊会话（当前一轮说完后停）。
+    let prev_stop_requested = locked
+      .direct_chat_sessions
+      .get(&group_id)
+      .map(|sess| sess.stop_requested);
     if workflow_mode != GroupWorkflowMode::Direct {
       if let Some(sess) = locked.direct_chat_sessions.get_mut(&group_id) {
         sess.stop_requested = true;
@@ -27952,6 +27959,12 @@ impl SessionManager {
     }
 
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      if let (Some(prev_stop), Some(sess)) = (
+        prev_stop_requested,
+        locked.direct_chat_sessions.get_mut(&group_id),
+      ) {
+        sess.stop_requested = prev_stop;
+      }
       locked.store.group_chats[idx].workflow_mode = prev_mode;
       locked.store.group_chats[idx].max_relay_hops = prev_hops;
       locked.store.group_chats[idx].commander = prev_commander;
@@ -28558,6 +28571,24 @@ impl SessionManager {
         // 由直聊流水线在下一轮带入，避免与自动来回并发冲突。
         let direct_interjection = workflow_mode == GroupWorkflowMode::Direct
           && locked.direct_chat_sessions.contains_key(&group_id);
+        // 同步预注册直聊会话（与插话判定同一把锁）：流水线 spawn 后
+        // 注册前的窗口里，第二条消息会被误判为新会话、停止请求会丢失。
+        if workflow_mode == GroupWorkflowMode::Direct
+          && !direct_interjection
+          && target_accounts.len() >= 2
+        {
+          locked.direct_chat_sessions.insert(
+            group_id.clone(),
+            DirectChatSession {
+              members: target_accounts[..2]
+                .iter()
+                .map(|(k, _, _)| k.clone())
+                .collect(),
+              stop_requested: false,
+              owner_user_msg_id: user_id.clone(),
+            },
+          );
+        }
         let total_targets = target_accounts.len();
         let mut jobs = Vec::with_capacity(total_targets);
         for (offset, (member_key, alias, auto_ch)) in target_accounts
@@ -28609,7 +28640,17 @@ impl SessionManager {
           msgs.drain(..excess);
         }
 
-        save_store_atomic(&locked.store_path, &locked.store)?;
+        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+          // 预注册的直聊会话随发送失败一并撤销，避免泄漏占用。
+          if locked
+            .direct_chat_sessions
+            .get(&group_id)
+            .is_some_and(|sess| sess.owner_user_msg_id == user_id)
+          {
+            locked.direct_chat_sessions.remove(&group_id);
+          }
+          return Err(err);
+        }
         Self::spawn_self_hosted_event_push_with_media(
           app,
           &locked.store.settings.webdav,
@@ -34793,7 +34834,11 @@ impl SessionManager {
 
     let (rounds, debate_preset, aliases, mut seen_user_ids) = {
       let mut locked = self.inner.lock().await;
-      if locked.direct_chat_sessions.contains_key(&group_id) {
+      let claimed = locked
+        .direct_chat_sessions
+        .get(&group_id)
+        .is_some_and(|sess| sess.owner_user_msg_id == user_msg_id);
+      if locked.direct_chat_sessions.contains_key(&group_id) && !claimed {
         drop(locked);
         for (_, msg_id, _) in &participants {
           self
@@ -34810,13 +34855,16 @@ impl SessionManager {
         }
         return;
       }
-      locked.direct_chat_sessions.insert(
-        group_id.clone(),
-        DirectChatSession {
-          members: participants.iter().map(|(k, _, _)| k.clone()).collect(),
-          stop_requested: false,
-        },
-      );
+      if !claimed {
+        locked.direct_chat_sessions.insert(
+          group_id.clone(),
+          DirectChatSession {
+            members: participants.iter().map(|(k, _, _)| k.clone()).collect(),
+            stop_requested: false,
+            owner_user_msg_id: user_msg_id.clone(),
+          },
+        );
+      }
       let grp = locked.store.group_chats.iter().find(|g| g.id == group_id);
       let rounds = grp.map(|g| g.max_relay_hops).unwrap_or(3);
       let debate = grp
@@ -34829,15 +34877,19 @@ impl SessionManager {
             .unwrap_or_else(|| k.uuid.chars().take(6).collect())
         })
         .collect();
-      let seen: std::collections::HashSet<String> = grp
-        .map(|g| {
-          g.messages
-            .iter()
-            .filter(|m| m.role == "user")
-            .map(|m| m.id.clone())
-            .collect()
-        })
-        .unwrap_or_default();
+      // 只把初始消息（含）之前的用户消息记为已见：初始消息之后到达的
+      // 是插话，须由流水线带入，不能因预注册窗口被吞。
+      let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+      if let Some(g) = grp {
+        for m in &g.messages {
+          if m.role == "user" {
+            seen.insert(m.id.clone());
+          }
+          if m.id == user_msg_id {
+            break;
+          }
+        }
+      }
       (rounds, debate, aliases, seen)
     };
 
@@ -34848,6 +34900,8 @@ impl SessionManager {
     };
     let mut last_reply: Option<String> = None;
     let mut current_user_msg_id = user_msg_id.clone();
+    let mut created_msg_ids: Vec<String> =
+      participants.iter().map(|(_, m, _)| m.clone()).collect();
 
     for turn in 0..total_turns {
       // 停止检查 + 收集用户插话
@@ -34940,6 +34994,7 @@ impl SessionManager {
           Self::snapshot_from_locked(&locked)
         };
         self.emit_snapshot(&app, &snap);
+        created_msg_ids.push(new_id.clone());
         new_id
       };
 
@@ -35024,10 +35079,41 @@ impl SessionManager {
       }
     }
 
-    // 会话结束：释放保活豁免，未用上的候场消息标记中止。
-    let snap = {
+    // 会话结束：释放保活豁免，未用上的候场消息标记中止（不能永久 Queued）。
+    let queued_leftovers: Vec<String> = {
       let mut locked = self.inner.lock().await;
       locked.direct_chat_sessions.remove(&group_id);
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .map(|g| {
+          g.messages
+            .iter()
+            .filter(|m| {
+              created_msg_ids.contains(&m.id) && m.status == GroupReplyStatus::Queued
+            })
+            .map(|m| m.id.clone())
+            .collect()
+        })
+        .unwrap_or_default()
+    };
+    for msg_id in &queued_leftovers {
+      self
+        .update_group_message_state(
+          &app,
+          &group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some("直聊已停止，本轮未执行".to_string())),
+          true,
+        )
+        .await;
+    }
+    let snap = {
+      let locked = self.inner.lock().await;
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(&app, &snap);
